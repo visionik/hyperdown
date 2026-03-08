@@ -1,0 +1,10 @@
+ProjectName: Number guesser
+Features: |
+  1. computer picks number from 1-9
+  2. user gets 3 guesses
+  3. after first guess, computer says "closer" "further" or "just as far" from the computer picked number
+  4. when user guesses the right number they win
+  5. after 3 guesses, start a new game
+  6. ____
+Constraints: |
+  - none

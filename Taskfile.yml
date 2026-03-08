@@ -1,0 +1,53 @@
+version: "3"
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  setup:
+    desc: Install project dependencies into the local virtual environment
+    cmds:
+      - .venv/bin/pip install --upgrade pip
+      - .venv/bin/pip install -e ".[dev]"
+
+  lint:
+    desc: Run lint checks
+    cmds:
+      - .venv/bin/ruff check src tests
+
+  fmt:
+    desc: Format code
+    cmds:
+      - .venv/bin/ruff format src tests
+
+  test:
+    desc: Run unit tests
+    cmds:
+      - .venv/bin/pytest tests/unit -q
+
+  "test:integration":
+    desc: Run integration tests
+    cmds:
+      - .venv/bin/pytest tests/integration -q -m integration
+
+  "test:e2e":
+    desc: Run e2e tests
+    cmds:
+      - .venv/bin/pytest tests/e2e -q -m e2e
+
+  "test:coverage":
+    desc: Run full test suite with coverage
+    cmds:
+      - .venv/bin/pytest --cov=src/hyperdown --cov-report=term-missing --cov-report=json --cov-fail-under=85
+      - .venv/bin/python scripts/check-coverage.py coverage.json 85
+
+  check:
+    desc: Full quality gate (lint + unit + integration + e2e + coverage)
+    deps: ["lint", "test", "test:integration", "test:e2e", "test:coverage"]
+
+  build:
+    desc: Build distributable package
+    cmds:
+      - .venv/bin/python -m build
