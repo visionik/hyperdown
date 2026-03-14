@@ -4,6 +4,7 @@ import json
 
 import typer
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from hyperdown.acp import build_acp_adapter
@@ -75,7 +76,23 @@ def run(
         expr_enabled=expr_enabled,
     )
 
-    state = engine.run(entry=entry, vars_override=merged_vars)
+    try:
+        state = engine.run(entry=entry, vars_override=merged_vars)
+    except Exception as exc:  # noqa: BLE001
+        message = str(exc)
+        guidance = "Use --var KEY=VALUE or remove --non-interactive to provide missing inputs."
+        if "Missing required input variable" not in message:
+            guidance = (
+                "Review the card reference and manifest settings, "
+                "then re-run with --acp-mock for isolation."
+            )
+        console.print(
+            Panel(
+                f"{message}\n{guidance}",
+                title="Execution Error",
+            )
+        )
+        raise typer.Exit(code=1) from exc
     if json_output:
         console.print(json.dumps(state.vars, indent=2, ensure_ascii=False))
         return

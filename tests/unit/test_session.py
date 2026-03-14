@@ -24,3 +24,24 @@ def test_in_memory_policy_skips_sidecar_io(tmp_path: Path) -> None:
     store.save(state)
     loaded = store.load()
     assert loaded.vars == {}
+
+
+def test_write_back_policy_invokes_hook_and_persists_sidecar(tmp_path: Path) -> None:
+    entry = f"file://{tmp_path / 'entry.md'}"
+    observed: dict[str, SessionState] = {}
+
+    def _hook(entry_uri: str, state: SessionState) -> None:
+        observed[entry_uri] = state
+
+    store = SessionStore(
+        persistence_policy="write-back",
+        entry_uri=entry,
+        write_back_hook=_hook,
+    )
+    state = SessionState(vars={"C": "3"}, history=["card"], errors=[{"msg": "x"}])
+    store.save(state)
+    loaded = store.load()
+    assert observed[entry].vars["C"] == "3"
+    assert loaded.vars["C"] == "3"
+    assert loaded.history == ["card"]
+    assert loaded.errors == [{"msg": "x"}]

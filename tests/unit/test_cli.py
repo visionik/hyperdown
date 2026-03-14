@@ -64,3 +64,33 @@ Write about {{Topic}}.
     )
     assert result.exit_code == 0
     assert "Hyperdown Session Variables" in result.stdout
+
+
+def test_cli_run_outputs_actionable_error_on_failure(tmp_path: Path) -> None:
+    card_file = tmp_path / "single.md"
+    card_file.write_text(
+        """
+# Card: Main
+[Topic](:?Topic)
+[Draft](:!Draft)
+```prompt
+Write about {{Topic}}.
+```
+""".strip(),
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_module.app,
+        [
+            "run",
+            str(card_file),
+            "--non-interactive",
+            "--acp-mock",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Execution Error" in result.stdout
+    assert "Missing required input variable" in result.stdout
+    assert "Use --var KEY=VALUE or remove --non-interactive" in result.stdout

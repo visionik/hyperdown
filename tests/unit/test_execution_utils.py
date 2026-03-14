@@ -29,13 +29,16 @@ def test_parse_vars_file_and_manifest_loading(tmp_path: Path) -> None:
     vars_path = tmp_path / "vars.yaml"
     vars_path.write_text("Name: Hyperdown", encoding="utf-8")
     assert parse_vars_file(str(vars_path)) == {"Name": "Hyperdown"}
-    legacy_manifest_path = tmp_path / "deck.hd.yaml"
-    legacy_manifest_path.write_text(
+    sidecar_manifest_path = tmp_path / "deck.hd.yaml"
+    sidecar_manifest_path.write_text(
         "entry: ./cards.md::Collect\npersistence_policy: sidecar\nretry_limit: 1\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError):
-        load_manifest_or_default(str(legacy_manifest_path))
+    sidecar_manifest = load_manifest_or_default(str(sidecar_manifest_path))
+    assert sidecar_manifest.entry.startswith("file://")
+    assert sidecar_manifest.entry.endswith("cards.md::Collect")
+    assert sidecar_manifest.persistence_policy == "sidecar"
+    assert sidecar_manifest.retry_limit == 1
 
     manifest_path = tmp_path / "deck.hd.md"
     manifest_path.write_text(
@@ -318,3 +321,29 @@ Write about {{Topic}}.
     fake_runtime = runtime_holder["runtime"]
     assert ("Start", "on_response") in fake_runtime.events
     assert ("Start", "on_after_extract") in fake_runtime.events
+
+
+def test_engine_renders_card_and_extraction_diagnostics(tmp_path: Path) -> None:
+    stack = tmp_path / "stack.md"
+    stack.write_text(
+        """
+# Card: Main
+[Topic](:?Topic)
+[Draft](:!Draft)
+```prompt
+Write about {{Topic}}.
+```
+""".strip(),
+        encoding="utf-8",
+    )
+    console = Console(record=True, width=160)
+    engine = HyperdownEngine(
+        adapter=MockACPAdapter(),
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=console,
+        config=EngineConfig(interactive=False),
+    )
+    engine.run(entry=str(stack), vars_override={"Topic": "Hyperdown"})
+    rendered = console.export_text()
+    assert "Card: Main" in rendered
+    assert "Extraction Results: Main" in rendered

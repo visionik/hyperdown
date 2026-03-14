@@ -136,3 +136,37 @@ retry_limit: 0
 
     assert any(item.endswith("cards-b.hd.md::BError") for item in state.history)
     assert not any(item.endswith("entry.hd.md::EntryError") for item in state.history)
+
+
+@pytest.mark.integration
+def test_sidecar_persistence_resumes_session_across_runs(tmp_path: Path) -> None:
+    stack_file = tmp_path / "stack.hd.md"
+    stack_file.write_text(
+        """
+---
+persistence_policy: sidecar
+---
+# Card: Main
+[Topic](:?Topic)
+[Draft](:!Draft)
+```prompt
+Write about {{Topic}}.
+```
+""".strip(),
+        encoding="utf-8",
+    )
+
+    resolver = URIResolver(policy=URITrustPolicy())
+    engine = HyperdownEngine(
+        adapter=MockACPAdapter(),
+        resolver=resolver,
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    first = engine.run(entry=str(stack_file), vars_override={"Topic": "Hyperdown"})
+    assert first.vars["Topic"] == "Hyperdown"
+    assert "Draft" in first.vars
+
+    second = engine.run(entry=str(stack_file), vars_override={})
+    assert second.vars["Topic"] == "Hyperdown"
+    assert "Draft" in second.vars

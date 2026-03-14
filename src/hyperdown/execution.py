@@ -6,7 +6,10 @@ from pathlib import Path
 
 import yaml
 from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
 from rich.prompt import Prompt
+from rich.table import Table
 
 from hyperdown.acp import ACPAdapter
 from hyperdown.extractors import (
@@ -100,6 +103,7 @@ class HyperdownEngine:
                     lua_runtime = build_lua_runtime(state=state, console=self._console)
                 if hops >= active_settings.max_execution_hops:
                     break
+                self._render_card(active_card)
                 self._dispatch_lua(
                     runtime=lua_runtime if active_settings.lua_enabled else None,
                     card=active_card,
@@ -150,12 +154,13 @@ class HyperdownEngine:
                         event="on_response",
                         response=response,
                     )
-                    self._apply_extraction(
+                    extracted = self._apply_extraction(
                         active_card,
                         response,
                         state,
                         active_settings.expr_enabled,
                     )
+                    self._render_extraction_results(active_card, extracted)
                     self._dispatch_lua(
                         runtime=lua_runtime if active_settings.lua_enabled else None,
                         card=active_card,
@@ -177,12 +182,13 @@ class HyperdownEngine:
                             event="on_response",
                             response=raw_response,
                         )
-                        self._apply_extraction(
+                        extracted = self._apply_extraction(
                             active_card,
                             raw_response,
                             state,
                             active_settings.expr_enabled,
                         )
+                        self._render_extraction_results(active_card, extracted)
                         self._dispatch_lua(
                             runtime=lua_runtime if active_settings.lua_enabled else None,
                             card=active_card,
@@ -244,7 +250,9 @@ class HyperdownEngine:
                 on_error_target = active_card.on_error_target if active_card else None
                 target = on_error_target or active_settings.on_error
                 if not target:
+                    self._render_error(error_context=error_context, next_target=None)
                     raise
+                self._render_error(error_context=error_context, next_target=target)
                 current_ref = self._resolver.resolve_target(source_uri, target)
                 hops += 1
 
@@ -298,7 +306,7 @@ class HyperdownEngine:
         response: str,
         state: SessionState,
         expr_enabled: bool,
-    ) -> None:
+    ) -> dict[str, str]:
         extracted = extract_layer1_fenced_blocks(response)
         if card.extract_template:
             try:
@@ -308,9 +316,12 @@ class HyperdownEngine:
             except ExtractionError:
                 # Keep Layer 1 data if Layer 2 fails.
                 pass
+        extracted_outputs: dict[str, str] = {}
         for output_cell in card.output_cells:
             if output_cell.variable in extracted:
                 state.vars[output_cell.variable] = extracted[output_cell.variable]
+                extracted_outputs[output_cell.variable] = extracted[output_cell.variable]
+        return extracted_outputs
 
     @staticmethod
     def _select_next_target(card: Card) -> str | None:
@@ -363,11 +374,55 @@ class HyperdownEngine:
         state.history.append(current_ref.key())
         return next_ref
 
+    def _render_card(self, card: Card) -> None:
+        self._console.print(
+            Panel(Markdown(card.raw_content), title=f"Card: {card.name}", subtitle=card.source_uri)
+        )
+
+    def _render_extraction_results(self, card: Card, extracted_outputs: dict[str, str]) -> None:
+        if not extracted_outputs:
+            return
+        table = Table(title=f"Extraction Results: {card.name}")
+        table.add_column("Variable")
+        table.add_column("Value")
+        for key in sorted(extracted_outputs.keys()):
+            table.add_row(key, extracted_outputs[key])
+        self._console.print(table)
+
+    def _render_error(self, *, error_context: ErrorContext, next_target: str | None) -> None:
+        guidance = (
+            f"Next action: route to {next_target}"
+            if next_target
+            else "Next action: stop run"
+        )
+        self._console.print(
+            Panel(
+                "\n".join(
+                    [
+                        f"type: {error_context.error_type}",
+                        f"message: {error_context.message}",
+                        f"card: {error_context.card}",
+                        f"source: {error_context.source_uri}",
+                        guidance,
+                    ]
+                ),
+                title="Execution Error",
+            )
+        )
+
 
 def load_manifest_or_default(entry: str) -> DeckManifest:
     path = Path(entry)
     if path.suffix in {".yaml", ".yml"}:
-        raise ValueError("Deck sidecar YAML is not supported; use YAML front matter in .hd.md")
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict):
+            raise ValueError("Deck manifest YAML must be a key-value mapping")
+        return _build_deck_manifest(
+            path=path,
+            data=data,
+            default_entry=f"file://{path.resolve()}::Main",
+            require_entry=True,
+        )
 
     front_matter = _load_deck_front_matter(path)
     if front_matter is not None:
@@ -410,6 +465,19 @@ def _has_uri_scheme(value: str) -> bool:
     return value.startswith("file://") or value.startswith("http://") or value.startswith("https://")
 
 
+def _int_setting(value: object, *, field_name: str) -> int:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise ValueError(f"{field_name} must be an integer, got: {value}") from exc
+    raise ValueError(f"{field_name} must be an integer-compatible value")
+
+
 def _build_deck_manifest(
     *,
     path: Path,
@@ -431,9 +499,18 @@ def _build_deck_manifest(
     uri_policy = URITrustPolicy(
         allow_http=bool(uri_policy_data.get("allow_http", False)),
         allowed_domains=list(uri_policy_data.get("allowed_domains", [])),
-        request_timeout_seconds=int(uri_policy_data.get("request_timeout_seconds", 20)),
-        max_response_bytes=int(uri_policy_data.get("max_response_bytes", 1_000_000)),
-        max_fetch_retries=int(uri_policy_data.get("max_fetch_retries", 2)),
+        request_timeout_seconds=_int_setting(
+            uri_policy_data.get("request_timeout_seconds", 20),
+            field_name="uri_policy.request_timeout_seconds",
+        ),
+        max_response_bytes=_int_setting(
+            uri_policy_data.get("max_response_bytes", 1_000_000),
+            field_name="uri_policy.max_response_bytes",
+        ),
+        max_fetch_retries=_int_setting(
+            uri_policy_data.get("max_fetch_retries", 2),
+            field_name="uri_policy.max_fetch_retries",
+        ),
     )
 
     on_error = data.get("on_error")
@@ -449,9 +526,12 @@ def _build_deck_manifest(
         cards=[str(item) for item in cards_value],
         persistence_policy=str(data.get("persistence_policy", "in-memory")),
         on_error=on_error if isinstance(on_error, str) else None,
-        retry_limit=int(data.get("retry_limit", 2)),
-        error_hop_limit=int(data.get("error_hop_limit", 5)),
-        max_execution_hops=int(data.get("max_execution_hops", 100)),
+        retry_limit=_int_setting(data.get("retry_limit", 2), field_name="retry_limit"),
+        error_hop_limit=_int_setting(data.get("error_hop_limit", 5), field_name="error_hop_limit"),
+        max_execution_hops=_int_setting(
+            data.get("max_execution_hops", 100),
+            field_name="max_execution_hops",
+        ),
         expr_enabled=bool(data.get("expr_enabled", False)),
         lua_enabled=bool(data.get("lua_enabled", False)),
         uri_policy=uri_policy,
@@ -508,14 +588,20 @@ def _apply_file_overrides(
             allowed_domains=list(
                 raw_uri_policy.get("allowed_domains", uri_policy.allowed_domains)
             ),
-            request_timeout_seconds=int(
-                raw_uri_policy.get("request_timeout_seconds", uri_policy.request_timeout_seconds)
+            request_timeout_seconds=_int_setting(
+                raw_uri_policy.get(
+                    "request_timeout_seconds",
+                    uri_policy.request_timeout_seconds,
+                ),
+                field_name="uri_policy.request_timeout_seconds",
             ),
-            max_response_bytes=int(
-                raw_uri_policy.get("max_response_bytes", uri_policy.max_response_bytes)
+            max_response_bytes=_int_setting(
+                raw_uri_policy.get("max_response_bytes", uri_policy.max_response_bytes),
+                field_name="uri_policy.max_response_bytes",
             ),
-            max_fetch_retries=int(
-                raw_uri_policy.get("max_fetch_retries", uri_policy.max_fetch_retries)
+            max_fetch_retries=_int_setting(
+                raw_uri_policy.get("max_fetch_retries", uri_policy.max_fetch_retries),
+                field_name="uri_policy.max_fetch_retries",
             ),
         )
 
@@ -530,9 +616,18 @@ def _apply_file_overrides(
         cards=base.cards,
         persistence_policy=str(scoped.get("persistence_policy", base.persistence_policy)),
         on_error=on_error,
-        retry_limit=int(scoped.get("retry_limit", base.retry_limit)),
-        error_hop_limit=int(scoped.get("error_hop_limit", base.error_hop_limit)),
-        max_execution_hops=int(scoped.get("max_execution_hops", base.max_execution_hops)),
+        retry_limit=_int_setting(
+            scoped.get("retry_limit", base.retry_limit),
+            field_name="retry_limit",
+        ),
+        error_hop_limit=_int_setting(
+            scoped.get("error_hop_limit", base.error_hop_limit),
+            field_name="error_hop_limit",
+        ),
+        max_execution_hops=_int_setting(
+            scoped.get("max_execution_hops", base.max_execution_hops),
+            field_name="max_execution_hops",
+        ),
         expr_enabled=bool(scoped.get("expr_enabled", base.expr_enabled)),
         lua_enabled=bool(scoped.get("lua_enabled", base.lua_enabled)),
         uri_policy=uri_policy,
