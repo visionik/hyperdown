@@ -17,6 +17,11 @@ tasks:
     cmds:
       - .venv/bin/ruff check src tests
 
+  typecheck:
+    desc: Run strict static type checks
+    cmds:
+      - .venv/bin/mypy src/hyperdown
+
   fmt:
     desc: Format code
     cmds:
@@ -36,6 +41,15 @@ tasks:
     desc: Run e2e tests
     cmds:
       - .venv/bin/pytest tests/e2e -q -m e2e
+  "test:fuzz":
+    desc: Run fuzz-style parser and extractor tests
+    cmds:
+      - .venv/bin/pytest tests/unit/test_fuzz_parser_extractors.py -q
+
+  "docs:check":
+    desc: Validate documentation coverage and runnable examples
+    cmds:
+      - .venv/bin/python scripts/validate-doc-examples.py
 
   "test:coverage":
     desc: Run full test suite with coverage
@@ -44,8 +58,8 @@ tasks:
       - .venv/bin/python scripts/check-coverage.py coverage.json 85
 
   check:
-    desc: Full quality gate (lint + unit + integration + e2e + coverage)
-    deps: ["lint", "test", "test:integration", "test:e2e", "test:coverage"]
+    desc: Full quality gate (lint + typecheck + unit + integration + e2e + coverage)
+    deps: ["lint", "typecheck", "test", "test:fuzz", "test:integration", "test:e2e", "docs:check", "test:coverage"]
 
   build:
     desc: Build distributable package

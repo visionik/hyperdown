@@ -11,6 +11,12 @@ Hyperdown is a Python CLI runtime for iterative card-stack LLM workflows.
 4. Run CLI:
    - `.venv/bin/hyperdown run path/to/deck.hd.md --vars-file vars.json --acp-mock`
 
+## Documentation
+- User guide: `docs/user-guide.md`
+- Contributor guide: `docs/contributor-guide.md`
+- Release process: `docs/release-process.md`
+- Validate docs examples/coverage: `task docs:check`
+
 ## CLI
 - `hyperdown run <entry>` where `<entry>` is:
   - a markdown card file (`.hd.md`) with optional YAML front matter deck settings.

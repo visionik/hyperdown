@@ -1,3 +1,7 @@
+import shutil
+import threading
+from contextlib import contextmanager
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -326,3 +330,73 @@ Generate
     )
     with pytest.raises(RuntimeError, match="Cycle detected on transition"):
         engine.run(entry=str(stack_file), vars_override={})
+
+
+@contextmanager
+def _serve_directory(directory: Path):
+    handler = lambda *args, **kwargs: SimpleHTTPRequestHandler(  # noqa: E731
+        *args,
+        directory=str(directory),
+        **kwargs,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        yield f"http://{host}:{port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.integration
+def test_fixture_local_multifile_prompt_extract_flow() -> None:
+    fixture_dir = Path(__file__).resolve().parents[1] / "fixtures" / "local-multifile"
+    deck = fixture_dir / "deck.hd.md"
+    resolver = URIResolver(policy=URITrustPolicy())
+    engine = HyperdownEngine(
+        adapter=MockACPAdapter(),
+        resolver=resolver,
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(deck), vars_override={"Topic": "Hyperdown"})
+    assert state.vars["Draft"] == "Draft for prompt."
+    assert state.vars["OpenQuestions"] == "What constraints remain?"
+
+
+@pytest.mark.integration
+def test_fixture_remote_uri_stack_prompt_extract_flow(tmp_path: Path) -> None:
+    fixture_dir = Path(__file__).resolve().parents[1] / "fixtures" / "remote"
+    working_remote = tmp_path / "remote"
+    working_remote.mkdir(parents=True)
+    shutil.copy2(fixture_dir / "remote-stack.hd.md", working_remote / "remote-stack.hd.md")
+
+    with _serve_directory(working_remote) as base_url:
+        manifest = tmp_path / "remote-manifest.hd.yaml"
+        manifest.write_text(
+            (
+                f"entry: {base_url}/remote-stack.hd.md::Main\n"
+                "retry_limit: 0\n"
+                "on_error: ::Err\n"
+                "uri_policy:\n"
+                "  allow_http: true\n"
+                "  allowed_domains: [127.0.0.1]\n"
+                "  request_timeout_seconds: 5\n"
+                "  max_response_bytes: 1000000\n"
+                "  max_fetch_retries: 1\n"
+            ),
+            encoding="utf-8",
+        )
+        resolver = URIResolver(policy=URITrustPolicy(allow_http=True))
+        engine = HyperdownEngine(
+            adapter=MockACPAdapter(),
+            resolver=resolver,
+            console=Console(record=True),
+            config=EngineConfig(interactive=False),
+        )
+        state = engine.run(entry=str(manifest), vars_override={"Topic": "Remote run"})
+        assert state.vars["Draft"] == "Draft for prompt."
+        assert state.vars["OpenQuestions"] == "What constraints remain?"
