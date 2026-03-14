@@ -1,16 +1,24 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import json
+import multiprocessing
 import re
+from queue import Empty
+from typing import Any, cast
 
-import jmespath
+_jmespath = cast(Any, importlib.import_module("jmespath"))
 
 FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_-]+)\n([\s\S]*?)\n```")
 TOKEN_RE = re.compile(r"\{\{(.*?)\}\}")
 MAX_EXPR_CHARS = 512
 MAX_EXPR_AST_NODES = 128
 MAX_EXPR_RESPONSE_CHARS = 200_000
+MAX_EXPR_WALL_TIME_SECONDS = 1.0
+MAX_EXPR_CPU_SECONDS = 1
+MAX_EXPR_MEMORY_BYTES = 64 * 1024 * 1024
+MAX_EXPR_RESULT_CHARS = 200_000
 
 
 class ExtractionError(RuntimeError):
@@ -111,7 +119,7 @@ def _extract_jsonpath(response: str, path: str) -> str:
         parsed = json.loads(response)
     except json.JSONDecodeError as exc:
         raise ExtractionError("JSONPath extraction requires JSON response") from exc
-    value = jmespath.search(path, parsed)
+    value = _jmespath.search(path, parsed)
     if value is None:
         raise ExtractionError(f"JSONPath did not resolve value for path: {path}")
     if isinstance(value, str):
@@ -126,9 +134,94 @@ def _extract_expr(response: str, expression: str) -> str:
         raise ExtractionError("response exceeds max allowed size for expr evaluation")
     tree = ast.parse(expression, mode="eval")
     _validate_safe_expr_ast(tree)
-    compiled = compile(tree, "<hyperdown-expr>", "eval")
-    value = eval(compiled, {"__builtins__": {}}, {"response": response})  # noqa: S307
-    return str(value)
+    return _evaluate_expr_in_sandbox(response=response, expression=expression)
+
+
+def _evaluate_expr_in_sandbox(*, response: str, expression: str) -> str:
+    ctx = multiprocessing.get_context("spawn")
+    result_queue: Any = ctx.Queue()
+    process = ctx.Process(
+        target=_expr_worker,
+        args=(
+            result_queue,
+            response,
+            expression,
+            MAX_EXPR_MEMORY_BYTES,
+            MAX_EXPR_CPU_SECONDS,
+            MAX_EXPR_RESULT_CHARS,
+        ),
+    )
+    process.start()
+    process.join(MAX_EXPR_WALL_TIME_SECONDS)
+    if process.is_alive():
+        process.terminate()
+        process.join()
+        raise ExtractionError("expr evaluation exceeded wall time limit")
+
+    try:
+        status, payload = cast(tuple[str, str], result_queue.get_nowait())
+    except Empty as exc:
+        if process.exitcode is not None and process.exitcode != 0:
+            raise ExtractionError("expr sandbox process exited without result") from exc
+        raise ExtractionError("expr sandbox produced no result") from exc
+
+    if status == "ok":
+        return payload
+    raise ExtractionError(payload)
+
+
+def _expr_worker(
+    result_queue: Any,
+    response: str,
+    expression: str,
+    memory_limit_bytes: int,
+    cpu_limit_seconds: int,
+    max_result_chars: int,
+) -> None:
+    try:
+        import resource
+    except ImportError as exc:
+        result_queue.put(("err", f"expr sandbox unsupported on this platform: {exc}"))
+        return
+
+    try:
+        _set_soft_limit(resource, resource.RLIMIT_CPU, cpu_limit_seconds)
+    except (ValueError, OSError) as exc:
+        result_queue.put(("err", f"failed to apply expr sandbox limits: {exc}"))
+        return
+    _try_set_memory_limit(resource, memory_limit_bytes)
+
+    try:
+        compiled = compile(expression, "<hyperdown-expr>", "eval")
+        value = eval(compiled, {"__builtins__": {}}, {"response": response})  # noqa: S307
+        rendered = str(value)
+        if len(rendered) > max_result_chars:
+            result_queue.put(("err", "expr result exceeds max allowed size"))
+            return
+        result_queue.put(("ok", rendered))
+    except BaseException as exc:  # noqa: BLE001
+        result_queue.put(("err", f"expr sandbox error: {type(exc).__name__}: {exc}"))
+
+
+def _set_soft_limit(resource_module: Any, limit_name: int, requested_value: int) -> None:
+    _current_soft, current_hard = resource_module.getrlimit(limit_name)
+    effective_hard = current_hard
+    if current_hard == resource_module.RLIM_INFINITY:
+        next_soft = requested_value
+    else:
+        next_soft = min(requested_value, current_hard)
+    resource_module.setrlimit(limit_name, (next_soft, effective_hard))
+
+
+def _try_set_memory_limit(resource_module: Any, requested_value: int) -> None:
+    for limit_name in ("RLIMIT_AS", "RLIMIT_DATA", "RLIMIT_RSS"):
+        if not hasattr(resource_module, limit_name):
+            continue
+        try:
+            _set_soft_limit(resource_module, getattr(resource_module, limit_name), requested_value)
+            return
+        except (ValueError, OSError):
+            continue
 
 
 def _validate_safe_expr_ast(tree: ast.AST) -> None:

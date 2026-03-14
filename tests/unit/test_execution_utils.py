@@ -388,3 +388,34 @@ Write about {{Topic}}.
     assert "Return the response using exactly these fenced blocks:" in sent_prompt
     assert "```Draft" in sent_prompt
     assert state.vars["_last_prompt"] == sent_prompt
+
+
+def test_engine_keeps_layer1_value_when_layer2_extracts_same_key(tmp_path: Path) -> None:
+    stack = tmp_path / "stack.md"
+    stack.write_text(
+        """
+# Card: Main
+[Draft](:!Draft)
+```prompt
+Generate
+```
+```extract
+{{Draft|regex:Draft marker: ([^\n]+)}}
+```
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class LayerConflictAdapter:
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del prompt, context_vars
+            return "```Draft\nfrom-layer1\n```\n\nDraft marker: from-layer2"
+
+    engine = HyperdownEngine(
+        adapter=LayerConflictAdapter(),
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(stack), vars_override={})
+    assert state.vars["Draft"] == "from-layer1"

@@ -172,3 +172,157 @@ Write about {{Topic}}.
     second = engine.run(entry=str(stack_file), vars_override={})
     assert second.vars["Topic"] == "Hyperdown"
     assert "Draft" in second.vars
+
+
+@pytest.mark.integration
+def test_error_card_halt_recovery_action(tmp_path: Path) -> None:
+    stack_file = tmp_path / "stack.hd.md"
+    stack_file.write_text(
+        """
+---
+retry_limit: 0
+on_error: ::Err
+---
+# Card: Main
+```prompt
+Generate
+```
+
+# Card: Err
+[Halt](::@halt)
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class AlwaysFailAdapter:
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del prompt, context_vars
+            raise RuntimeError("transport boom")
+
+    engine = HyperdownEngine(
+        adapter=AlwaysFailAdapter(),
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(stack_file), vars_override={})
+    assert state.vars["_error.type"] == "RuntimeError"
+    assert state.vars["_error.card"] == "Main"
+
+
+@pytest.mark.integration
+def test_error_card_retry_recovery_action(tmp_path: Path) -> None:
+    stack_file = tmp_path / "stack.hd.md"
+    stack_file.write_text(
+        """
+---
+retry_limit: 0
+on_error: ::Err
+---
+# Card: Main
+[Draft](:!Draft)
+```prompt
+Generate
+```
+
+# Card: Err
+[Retry](::@retry)
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class FlakyAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del prompt, context_vars
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("first attempt fails")
+            return "```Draft\nrecovered\n```"
+
+    adapter = FlakyAdapter()
+    engine = HyperdownEngine(
+        adapter=adapter,
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(stack_file), vars_override={})
+    assert adapter.calls == 2
+    assert state.vars["Draft"] == "recovered"
+
+
+@pytest.mark.integration
+def test_error_card_branch_recovery_action(tmp_path: Path) -> None:
+    stack_file = tmp_path / "stack.hd.md"
+    stack_file.write_text(
+        """
+---
+retry_limit: 0
+on_error: ::Err
+---
+# Card: Main
+```prompt
+Generate
+```
+
+# Card: Err
+[Branch](::Fallback)
+
+# Card: Fallback
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class AlwaysFailAdapter:
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del prompt, context_vars
+            raise RuntimeError("transport boom")
+
+    engine = HyperdownEngine(
+        adapter=AlwaysFailAdapter(),
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(stack_file), vars_override={})
+    assert state.vars["_error.card"] == "Main"
+    assert any(item.endswith("::Err") for item in state.history)
+
+
+@pytest.mark.integration
+def test_error_routing_cycle_detection_with_retry_loop(tmp_path: Path) -> None:
+    stack_file = tmp_path / "stack.hd.md"
+    stack_file.write_text(
+        """
+---
+retry_limit: 0
+error_hop_limit: 20
+on_error: ::Err
+---
+# Card: Main
+```prompt
+Generate
+```
+
+# Card: Err
+[Retry](::@retry)
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class AlwaysFailAdapter:
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del prompt, context_vars
+            raise RuntimeError("transport boom")
+
+    engine = HyperdownEngine(
+        adapter=AlwaysFailAdapter(),
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    with pytest.raises(RuntimeError, match="Cycle detected on transition"):
+        engine.run(entry=str(stack_file), vars_override={})

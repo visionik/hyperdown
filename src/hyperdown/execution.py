@@ -85,6 +85,7 @@ class HyperdownEngine:
         current_ref = entry_ref
         retries_per_card: dict[str, int] = {}
         transition_count: dict[tuple[str, str], int] = {}
+        pending_retry_ref: CardRef | None = None
         error_hops = 0
         hops = 0
         lua_runtime: LuaHookRuntime | None = None
@@ -218,6 +219,19 @@ class HyperdownEngine:
                 next_target = self._select_next_target(active_card)
                 if next_target is None:
                     break
+                if pending_retry_ref is not None and self._is_recovery_halt_target(next_target):
+                    break
+                if pending_retry_ref is not None and self._is_recovery_retry_target(next_target):
+                    retries_per_card[pending_retry_ref.key()] = 0
+                    current_ref = self._transition_to_ref(
+                        current_ref=current_ref,
+                        next_ref=pending_retry_ref,
+                        transition_count=transition_count,
+                        state=state,
+                    )
+                    pending_retry_ref = None
+                    hops += 1
+                    continue
 
                 current_ref = self._transition_to_target(
                     current_ref=current_ref,
@@ -226,6 +240,7 @@ class HyperdownEngine:
                     transition_count=transition_count,
                     state=state,
                 )
+                pending_retry_ref = None
                 hops += 1
             except Exception as exc:  # noqa: BLE001
                 card_key = current_ref.key()
@@ -257,7 +272,17 @@ class HyperdownEngine:
                     self._render_error(error_context=error_context, next_target=None)
                     raise
                 self._render_error(error_context=error_context, next_target=target)
-                current_ref = self._resolver.resolve_target(source_uri, target)
+                current_ref = self._transition_to_target(
+                    current_ref=current_ref,
+                    source_uri=source_uri,
+                    target=target,
+                    transition_count=transition_count,
+                    state=state,
+                )
+                pending_retry_ref = CardRef(
+                    uri=source_uri,
+                    card_name=card_name,
+                )
                 hops += 1
 
         session_store.save(state)
@@ -314,9 +339,14 @@ class HyperdownEngine:
         extracted = extract_layer1_fenced_blocks(response)
         if card.extract_template:
             try:
-                extracted.update(
-                    extract_with_template(response, card.extract_template, allow_expr=expr_enabled)
+                template_extracted = extract_with_template(
+                    response,
+                    card.extract_template,
+                    allow_expr=expr_enabled,
                 )
+                for key, value in template_extracted.items():
+                    if key not in extracted:
+                        extracted[key] = value
             except ExtractionError:
                 # Keep Layer 1 data if Layer 2 fails.
                 pass
@@ -371,12 +401,37 @@ class HyperdownEngine:
         state: SessionState,
     ) -> CardRef:
         next_ref = self._resolver.resolve_target(source_uri, target)
+        return self._transition_to_ref(
+            current_ref=current_ref,
+            next_ref=next_ref,
+            transition_count=transition_count,
+            state=state,
+        )
+
+    @staticmethod
+    def _transition_to_ref(
+        *,
+        current_ref: CardRef,
+        next_ref: CardRef,
+        transition_count: dict[tuple[str, str], int],
+        state: SessionState,
+    ) -> CardRef:
         transition_key = (current_ref.key(), next_ref.key())
         transition_count[transition_key] = transition_count.get(transition_key, 0) + 1
         if transition_count[transition_key] > 3:
             raise RuntimeError(f"Cycle detected on transition {transition_key}")
         state.history.append(current_ref.key())
         return next_ref
+
+    @staticmethod
+    def _is_recovery_retry_target(target: str) -> bool:
+        normalized = target.strip().lower()
+        return normalized in {"::@retry", "@retry", "::retry", "retry"}
+
+    @staticmethod
+    def _is_recovery_halt_target(target: str) -> bool:
+        normalized = target.strip().lower()
+        return normalized in {"::@halt", "@halt", "::halt", "halt"}
 
     def _render_card(self, card: Card) -> None:
         self._console.print(
