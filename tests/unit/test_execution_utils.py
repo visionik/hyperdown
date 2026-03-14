@@ -347,3 +347,44 @@ Write about {{Topic}}.
     rendered = console.export_text()
     assert "Card: Main" in rendered
     assert "Extraction Results: Main" in rendered
+
+
+def test_engine_appends_layer1_contract_and_captures_prompt_response(tmp_path: Path) -> None:
+    stack = tmp_path / "stack.md"
+    stack.write_text(
+        """
+# Card: Main
+[Topic](:?Topic)
+[Draft](:!Draft)
+```prompt
+Write about {{Topic}}.
+```
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class CaptureAdapter:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
+            del context_vars
+            self.prompts.append(prompt)
+            return "```Draft\ncaptured\n```"
+
+    adapter = CaptureAdapter()
+    engine = HyperdownEngine(
+        adapter=adapter,
+        resolver=URIResolver(policy=URITrustPolicy()),
+        console=Console(record=True),
+        config=EngineConfig(interactive=False),
+    )
+    state = engine.run(entry=str(stack), vars_override={"Topic": "Hyperdown"})
+
+    assert state.vars["Draft"] == "captured"
+    assert state.vars["_raw_response"] == "```Draft\ncaptured\n```"
+    sent_prompt = adapter.prompts[0]
+    assert "Write about Hyperdown." in sent_prompt
+    assert "Return the response using exactly these fenced blocks:" in sent_prompt
+    assert "```Draft" in sent_prompt
+    assert state.vars["_last_prompt"] == sent_prompt

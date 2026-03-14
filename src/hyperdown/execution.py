@@ -19,7 +19,7 @@ from hyperdown.extractors import (
 )
 from hyperdown.lua_runtime import LuaHookRuntime, build_lua_runtime
 from hyperdown.models import Card, CardRef, DeckManifest, ErrorContext, SessionState, URITrustPolicy
-from hyperdown.prompting import render_prompt
+from hyperdown.prompting import append_layer1_contract, render_prompt
 from hyperdown.resolver import URIResolver
 from hyperdown.session import SessionStore
 
@@ -143,7 +143,11 @@ class HyperdownEngine:
                     continue
 
                 if active_card.prompt_template:
-                    prompt_text = render_prompt(active_card.prompt_template, state.vars)
+                    rendered_prompt = render_prompt(active_card.prompt_template, state.vars)
+                    prompt_text = append_layer1_contract(
+                        rendered_prompt,
+                        [cell.variable for cell in active_card.output_cells],
+                    )
                     response = self._adapter.send_prompt(prompt_text, state.vars)
                     state.vars["_raw_response"] = response
                     state.vars["_last_prompt"] = prompt_text

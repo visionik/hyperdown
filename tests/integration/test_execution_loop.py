@@ -79,6 +79,8 @@ Write about {{Topic}}.
     state = engine.run(entry=str(stack_file), vars_override={"Topic": "Hyperdown"})
     assert state.vars["Draft"] == "Draft for prompt."
     assert state.vars["OpenQuestions"] == "What constraints remain?"
+    assert "```Draft" in state.vars["_raw_response"]
+    assert state.vars["_last_prompt"] == "Write about Hyperdown."
 
 
 @pytest.mark.integration

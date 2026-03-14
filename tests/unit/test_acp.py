@@ -6,8 +6,10 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+import requests
 
 from hyperdown.acp import (
+    ACPTransportError,
     HttpACPAdapter,
     MockACPAdapter,
     PythonSdkACPAdapter,
@@ -17,13 +19,25 @@ from hyperdown.acp import (
 
 
 class _DummyResponse:
-    def __init__(self, payload: dict[str, object]) -> None:
+    def __init__(
+        self,
+        payload: object,
+        *,
+        headers: dict[str, str] | None = None,
+        text: str = "",
+        raise_error: Exception | None = None,
+    ) -> None:
         self._payload = payload
+        self.headers = headers or {"Content-Type": "application/json"}
+        self.text = text
+        self._raise_error = raise_error
 
     def raise_for_status(self) -> None:
+        if self._raise_error is not None:
+            raise self._raise_error
         return None
 
-    def json(self) -> dict[str, object]:
+    def json(self) -> object:
         return self._payload
 
 
@@ -77,8 +91,65 @@ def test_http_adapter_raises_when_response_missing_text_fields(
 
     monkeypatch.setattr("hyperdown.acp.requests.post", _fake_post)
     adapter = HttpACPAdapter(endpoint="https://example.test/acp")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(ACPTransportError, match="protocol:"):
         adapter.send_prompt("prompt", {})
+
+
+def test_http_adapter_retries_timeout_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"count": 0}
+
+    def _fake_post(*args: object, **kwargs: object) -> _DummyResponse:
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise requests.Timeout("slow")
+        return _DummyResponse({"text": "ok"})
+
+    monkeypatch.setattr("hyperdown.acp.requests.post", _fake_post)
+    adapter = HttpACPAdapter(endpoint="https://example.test/acp", max_retries=2)
+    out = adapter.send_prompt("prompt", {})
+    assert out == "ok"
+    assert calls["count"] == 3
+
+
+def test_http_adapter_maps_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    http_error = requests.HTTPError("bad gateway")
+    http_error.response = SimpleNamespace(status_code=502)  # type: ignore[assignment]
+
+    def _fake_post(*args: object, **kwargs: object) -> _DummyResponse:
+        return _DummyResponse({"unused": "value"}, raise_error=http_error)
+
+    monkeypatch.setattr("hyperdown.acp.requests.post", _fake_post)
+    adapter = HttpACPAdapter(endpoint="https://example.test/acp")
+    with pytest.raises(ACPTransportError, match="http:"):
+        adapter.send_prompt("prompt", {})
+
+
+def test_http_adapter_maps_network_error_after_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"count": 0}
+
+    def _fake_post(*args: object, **kwargs: object) -> _DummyResponse:
+        calls["count"] += 1
+        raise requests.ConnectionError("network down")
+
+    monkeypatch.setattr("hyperdown.acp.requests.post", _fake_post)
+    adapter = HttpACPAdapter(endpoint="https://example.test/acp", max_retries=1)
+    with pytest.raises(ACPTransportError, match="network:"):
+        adapter.send_prompt("prompt", {})
+    assert calls["count"] == 2
+
+
+def test_http_adapter_parses_sse_fallback_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_post(*args: object, **kwargs: object) -> _DummyResponse:
+        return _DummyResponse(
+            {},
+            headers={"Content-Type": "text/event-stream"},
+            text='data: {"text":"first"}\n\ndata: second\n\ndata: [DONE]\n',
+        )
+
+    monkeypatch.setattr("hyperdown.acp.requests.post", _fake_post)
+    adapter = HttpACPAdapter(endpoint="https://example.test/acp")
+    out = adapter.send_prompt("prompt", {})
+    assert out == "first\nsecond"
 
 
 def test_build_adapter_http_when_sdk_disabled() -> None:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import requests
 
@@ -11,6 +12,13 @@ import requests
 class ACPAdapter(Protocol):
     def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
         ...
+
+
+class ACPTransportError(RuntimeError):
+    def __init__(self, *, category: str, message: str) -> None:
+        super().__init__(f"{category}: {message}")
+        self.category = category
+        self.message = message
 
 
 @dataclass(slots=True)
@@ -30,25 +38,82 @@ class HttpACPAdapter:
     endpoint: str
     timeout_seconds: int = 30
     api_key: str | None = None
+    max_retries: int = 2
 
     def send_prompt(self, prompt: str, context_vars: dict[str, str]) -> str:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         payload = {"prompt": prompt, "vars": context_vars}
-        response = requests.post(
-            self.endpoint,
-            headers=headers,
-            json=payload,
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        data = response.json()
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = requests.post(
+                    self.endpoint,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+                content_type = response.headers.get("Content-Type", "")
+                if "text/event-stream" in content_type:
+                    return self._extract_sse_text(response.text)
+                data = response.json()
+                return self._extract_json_text(data)
+            except requests.Timeout as exc:
+                if attempt < self.max_retries:
+                    continue
+                raise ACPTransportError(category="timeout", message=str(exc)) from exc
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else "unknown"
+                raise ACPTransportError(
+                    category="http",
+                    message=f"status={status} {exc}",
+                ) from exc
+            except requests.RequestException as exc:
+                if attempt < self.max_retries:
+                    continue
+                raise ACPTransportError(category="network", message=str(exc)) from exc
+            except ValueError as exc:
+                raise ACPTransportError(category="protocol", message=str(exc)) from exc
+        raise ACPTransportError(category="network", message="request failed after retries")
+
+    @staticmethod
+    def _extract_json_text(data: object) -> str:
+        if not isinstance(data, dict):
+            raise ValueError("ACP HTTP response body must be a JSON object")
         for key in ("response", "text", "content"):
             value = data.get(key)
             if isinstance(value, str):
                 return value
-        raise RuntimeError("ACP HTTP response missing expected text field")
+        raise ValueError("ACP HTTP response missing expected text field")
+
+    @staticmethod
+    def _extract_sse_text(raw: str) -> str:
+        chunks: list[str] = []
+        for line in raw.splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            if payload.startswith("{"):
+                try:
+                    parsed = json.loads(payload)
+                except json.JSONDecodeError:
+                    chunks.append(payload)
+                    continue
+                if isinstance(parsed, dict):
+                    for key in ("response", "text", "content"):
+                        value = parsed.get(key)
+                        if isinstance(value, str):
+                            chunks.append(value)
+                            break
+                    continue
+            chunks.append(payload)
+        rendered = "\n".join(chunks).strip()
+        if not rendered:
+            raise ValueError("ACP SSE response did not contain text payload")
+        return rendered
 
 
 class _SdkClientCollector:
@@ -104,7 +169,7 @@ class _SdkClientCollector:
 class PythonSdkACPAdapter:
     def __init__(self, *, agent_command: str, agent_args: list[str] | None = None) -> None:
         try:
-            import acp  # type: ignore[import-not-found]
+            import acp
         except ImportError as exc:
             raise RuntimeError("ACP Python SDK not installed in current environment") from exc
         self._sdk = acp
@@ -118,7 +183,7 @@ class PythonSdkACPAdapter:
         del context_vars
         client = _SdkClientCollector()
         async with self._sdk.spawn_agent_process(
-            client,
+            cast(Any, client),
             self._agent_command,
             *self._agent_args,
             env=os.environ.copy(),
